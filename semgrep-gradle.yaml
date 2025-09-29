@@ -1,0 +1,83 @@
+# Semgrep scans: No Dependency Lockfiles in Source
+name: Semgrep Scan
+
+on:
+  # Scan changed files in PRs (diff-aware scanning):
+  pull_request: {}
+  # Scan on-demand through GitHub Actions interface:
+  workflow_dispatch: {}
+  # Scan mainline branch on push:
+  push:
+    branches: ["main"]
+  # Scheduled full scan
+  schedule:
+    - cron: '0 0 * * *' # Scan every day at midnight UTC
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.head_ref }}
+  cancel-in-progress: true
+
+permissions:
+  # required for all workflows
+  security-events: write
+  # for workflows in private repos
+  actions: read
+  contents: read
+  pull-requests: write
+
+jobs:
+  buildGradleLockfile:
+    # Test external runners in AWS Codebuild
+    runs-on: 
+      - codebuild-${{ github.run_id }}-${{ github.run_attempt }}
+      - image:linux-5.0
+      - instance-size:large
+    # runs-on: ubuntu-latest
+
+    # Don't build/scan if this is a Dependabot-initiated change
+    if: (github.actor != 'dependabot[bot]')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0 (SHA-pinned action version)
+      - name: Resolve And Lock All Gradle deps
+        id: run-gradle
+        uses: ./.github/run-gradle
+        with:
+          name: Build lockfiles
+          command: resolveAndLockAll --write-locks --no-configuration-cache --no-parallel
+          gradle-encryption-key: ${{ secrets.GRADLE_ENCRYPTION_KEY }}
+          github-access-token: ${{ secrets.GHA_READ_PACKAGES }}
+      - name: Upload lockfile Artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: gradlelockfile
+          path: ${{ github.workspace }}/**/*.lockfile
+  semgrep:
+    needs: buildGradleLockfile
+    # User definable name of this GitHub Actions job.
+    name: semgrep/ci
+    runs-on:
+      - codebuild-${{ github.run_id }}-${{ github.run_attempt }}
+      - image:linux-5.0
+      - instance-size:medium
+    # runs-on: ubuntu-latest
+
+    container:
+      # A Docker image with Semgrep installed. Do not change this.
+      image: semgrep/semgrep:latest
+
+    # Skip any PR created by dependabot to avoid permission issues:
+    if: (github.actor != 'dependabot[bot]')
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+      - name: Download artifact from previous job
+        uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5.0.0
+        with:
+          name: gradlelockfile
+      - name: Semgrep Scan
+        run: semgrep ci --pro
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
